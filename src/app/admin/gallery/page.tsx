@@ -9,7 +9,7 @@ import { db } from "@/lib/firebase";
 import { doc, setDoc, deleteDoc, writeBatch } from "firebase/firestore";
 import type { GalleryItem, GallerySettings, DriveBridgeFile } from "@/lib/data";
 import {
-  swapCollectionOrder,
+  reorderCollectionItems,
   extractDriveFileId,
   isDriveFolderInput,
   getDriveGalleryImageUrl,
@@ -28,8 +28,7 @@ import {
   X,
   Edit2,
   Trash2,
-  ArrowUp,
-  ArrowDown,
+  GripVertical,
   Eye,
   EyeOff,
   ExternalLink,
@@ -81,9 +80,10 @@ function AdminResilientImage({
         src={activeSrc}
         alt={alt}
         fill
+        draggable={false}
         referrerPolicy="no-referrer"
         sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 33vw"
-        className="object-cover transition-transform duration-300 group-hover:scale-105"
+        className="object-cover transition-transform duration-300 group-hover:scale-105 select-none"
         onError={() => {
           if (urlIndex + 1 < candidates.length) {
             setUrlIndex((prev) => prev + 1);
@@ -146,6 +146,17 @@ export default function AdminGalleryPage() {
   // Preview Modal State
   const [previewItem, setPreviewItem] = useState<GalleryItem | null>(null);
 
+  // Drag & Drop Reorder State
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [optimisticOrderIds, setOptimisticOrderIds] = useState<string[] | null>(
+    null
+  );
+  const [reordering, setReordering] = useState(false);
+  const touchDragRef = useRef<{ sourceId: string; targetId: string } | null>(
+    null
+  );
+
   const activeBridgeUrl = useMemo(() => {
     return (
       settings?.bridgeUrl?.trim() ||
@@ -207,6 +218,36 @@ export default function AdminGalleryPage() {
   const unsavedDriveItems = useMemo(() => {
     return allGalleryItems.filter((item) => item.fromDriveOnly);
   }, [allGalleryItems]);
+
+  // Apply optimistic drag order immediately for zero-flicker drops
+  const displayedGalleryItems = useMemo(() => {
+    if (!optimisticOrderIds) return allGalleryItems;
+    const byId = new Map(allGalleryItems.map((item) => [item.id, item]));
+    const ordered: GalleryItem[] = [];
+    for (const id of optimisticOrderIds) {
+      const found = byId.get(id);
+      if (found) {
+        ordered.push(found);
+        byId.delete(id);
+      }
+    }
+    for (const remaining of byId.values()) {
+      ordered.push(remaining);
+    }
+    return ordered;
+  }, [allGalleryItems, optimisticOrderIds]);
+
+  // Clear optimistic order once Firestore snapshot reflects the committed order
+  useEffect(() => {
+    if (!optimisticOrderIds || reordering) return;
+    const dbIds = sortedDbGallery.map((item) => item.id);
+    const matches =
+      dbIds.length === optimisticOrderIds.length &&
+      dbIds.every((id, idx) => id === optimisticOrderIds[idx]);
+    if (matches) {
+      setOptimisticOrderIds(null);
+    }
+  }, [sortedDbGallery, optimisticOrderIds, reordering]);
 
   // Automatically upload newly detected Drive photos to Firestore as public
   // using the Drive image title as caption/description (no manual button needed)
@@ -464,14 +505,40 @@ export default function AdminGalleryPage() {
     }
   };
 
-  const handleMove = async (index: number, direction: "up" | "down") => {
-    if (unsavedDriveItems.length > 0 || autoSavingDrive) return;
-    try {
-      await swapCollectionOrder("gallery", sortedDbGallery, index, direction);
-    } catch {
-      toast.error("Failed to reorder gallery.");
-    }
-  };
+  const canReorder =
+    unsavedDriveItems.length === 0 && !autoSavingDrive && !reordering;
+
+  const handleReorderById = useCallback(
+    async (sourceId: string, targetId: string) => {
+      if (!sourceId || !targetId || sourceId === targetId) return;
+      if (unsavedDriveItems.length > 0 || autoSavingDrive || reordering) return;
+
+      const currentList = displayedGalleryItems.filter(
+        (item) => !item.fromDriveOnly
+      );
+      const fromIndex = currentList.findIndex((item) => item.id === sourceId);
+      const toIndex = currentList.findIndex((item) => item.id === targetId);
+      if (fromIndex === -1 || toIndex === -1 || fromIndex === toIndex) return;
+
+      const reordered = [...currentList];
+      const [moved] = reordered.splice(fromIndex, 1);
+      reordered.splice(toIndex, 0, moved);
+
+      setOptimisticOrderIds(reordered.map((item) => item.id));
+      setReordering(true);
+      try {
+        await reorderCollectionItems("gallery", reordered);
+        toast.success(`Placed photo at #${toIndex + 1}`);
+      } catch (err: unknown) {
+        setOptimisticOrderIds(null);
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(`Failed to reorder gallery: ${msg}`);
+      } finally {
+        setReordering(false);
+      }
+    },
+    [displayedGalleryItems, unsavedDriveItems.length, autoSavingDrive, reordering]
+  );
 
   const isSyncBusy = driveSyncing || autoSavingDrive;
 
@@ -505,7 +572,7 @@ export default function AdminGalleryPage() {
             )}
           </div>
           <p className="text-sm text-muted-foreground">
-            Photos uploaded to Google Drive appear automatically using their filename as caption.
+            Photos uploaded to Google Drive appear automatically using their filename as caption. Drag any photo to change its rank.
           </p>
         </div>
 
@@ -669,44 +736,169 @@ export default function AdminGalleryPage() {
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-          {allGalleryItems.map((item, idx) => {
+          {displayedGalleryItems.map((item, idx) => {
             const fileIdentifier = item.fileId || item.driveUrl;
             const viewUrl = getDriveViewUrl(fileIdentifier);
+            const itemDraggable = canReorder && !item.fromDriveOnly;
+            const isBeingDragged = draggedId === item.id;
+            const isDropTarget =
+              dragOverId === item.id && draggedId !== null && draggedId !== item.id;
 
             return (
               <div
                 key={item.id}
-                className={`rounded-2xl border overflow-hidden flex flex-col transition-all ${
-                  item.isHidden
-                    ? "border-border/40 bg-muted/20 opacity-75"
-                    : "border-border/60 bg-card/50 hover:border-border"
+                data-gallery-card-id={item.id}
+                draggable={itemDraggable}
+                onDragStart={(e) => {
+                  if (!itemDraggable) {
+                    e.preventDefault();
+                    return;
+                  }
+                  setDraggedId(item.id);
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", item.id);
+                }}
+                onDragOver={(e) => {
+                  if (!draggedId || draggedId === item.id || item.fromDriveOnly) {
+                    return;
+                  }
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dragOverId !== item.id) {
+                    setDragOverId(item.id);
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (
+                    dragOverId === item.id &&
+                    !e.currentTarget.contains(e.relatedTarget as Node | null)
+                  ) {
+                    setDragOverId(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const sourceId =
+                    draggedId || e.dataTransfer.getData("text/plain");
+                  setDraggedId(null);
+                  setDragOverId(null);
+                  if (sourceId && sourceId !== item.id && !item.fromDriveOnly) {
+                    void handleReorderById(sourceId, item.id);
+                  }
+                }}
+                onDragEnd={() => {
+                  setDraggedId(null);
+                  setDragOverId(null);
+                }}
+                className={`rounded-2xl border overflow-hidden flex flex-col transition-all duration-200 ${
+                  itemDraggable ? "cursor-grab active:cursor-grabbing" : ""
+                } ${
+                  isBeingDragged
+                    ? "opacity-45 scale-[0.98] border-primary/50"
+                    : isDropTarget
+                      ? "ring-2 ring-primary ring-offset-2 ring-offset-background border-primary bg-primary/5 scale-[1.01]"
+                      : item.isHidden
+                        ? "border-border/40 bg-muted/20 opacity-75"
+                        : "border-border/60 bg-card/50 hover:border-border"
                 }`}
               >
                 {/* Thumbnail */}
-                <button
-                  type="button"
-                  onClick={() => setPreviewItem(item)}
-                  className="relative w-full aspect-[4/3] bg-muted/40 overflow-hidden group cursor-pointer flex items-center justify-center"
-                  title="Preview photo"
-                >
-                  {fileIdentifier ? (
-                    <AdminResilientImage
-                      key={fileIdentifier}
-                      fileIdOrUrl={fileIdentifier}
-                      alt={item.description || "Gallery photo"}
-                      width={600}
-                      fillMode
-                    />
-                  ) : (
-                    <ImageIcon className="w-7 h-7 text-muted-foreground/60" />
-                  )}
+                <div className="relative w-full aspect-[4/3] bg-muted/40 overflow-hidden group">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewItem(item)}
+                    className="relative w-full h-full cursor-pointer flex items-center justify-center"
+                    title="Preview photo"
+                  >
+                    {fileIdentifier ? (
+                      <AdminResilientImage
+                        key={fileIdentifier}
+                        fileIdOrUrl={fileIdentifier}
+                        alt={item.description || "Gallery photo"}
+                        width={600}
+                        fillMode
+                      />
+                    ) : (
+                      <ImageIcon className="w-7 h-7 text-muted-foreground/60" />
+                    )}
+                  </button>
 
                   {item.isHidden && (
-                    <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-black/65 text-amber-300 backdrop-blur-sm">
+                    <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-black/65 text-amber-300 backdrop-blur-sm pointer-events-none">
                       Private
                     </span>
                   )}
-                </button>
+
+                  {/* Rank Badge & Touch Drag Handle */}
+                  {!item.fromDriveOnly && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        if (e.pointerType === "mouse" || !itemDraggable) return;
+                        e.preventDefault();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        touchDragRef.current = {
+                          sourceId: item.id,
+                          targetId: item.id,
+                        };
+                        setDraggedId(item.id);
+                        setDragOverId(item.id);
+                      }}
+                      onPointerMove={(e) => {
+                        if (!touchDragRef.current) return;
+                        const el = document.elementFromPoint(
+                          e.clientX,
+                          e.clientY
+                        ) as HTMLElement | null;
+                        const cardEl = el?.closest(
+                          "[data-gallery-card-id]"
+                        ) as HTMLElement | null;
+                        const overId = cardEl?.dataset.galleryCardId || null;
+                        if (overId && overId !== touchDragRef.current.targetId) {
+                          touchDragRef.current.targetId = overId;
+                          setDragOverId(overId);
+                        }
+                      }}
+                      onPointerUp={(e) => {
+                        if (!touchDragRef.current) return;
+                        const { sourceId, targetId } = touchDragRef.current;
+                        touchDragRef.current = null;
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                        setDraggedId(null);
+                        setDragOverId(null);
+                        if (sourceId && targetId && sourceId !== targetId) {
+                          void handleReorderById(sourceId, targetId);
+                        }
+                      }}
+                      onPointerCancel={(e) => {
+                        if (!touchDragRef.current) return;
+                        touchDragRef.current = null;
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                        setDraggedId(null);
+                        setDragOverId(null);
+                      }}
+                      className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-black/60 text-white/95 backdrop-blur-sm border border-white/15 touch-none cursor-grab active:cursor-grabbing select-none"
+                      title="Drag to reorder rank"
+                      aria-label={`Rank ${idx + 1}. Drag to reorder`}
+                    >
+                      <GripVertical className="w-3 h-3 opacity-80" />
+                      <span>#{idx + 1}</span>
+                    </button>
+                  )}
+
+                  {/* Drop Target Rank Indicator */}
+                  {isDropTarget && (
+                    <div className="absolute inset-0 bg-primary/20 backdrop-blur-[1px] flex items-center justify-center pointer-events-none">
+                      <span className="px-3 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold shadow-md">
+                        Drop at #{idx + 1}
+                      </span>
+                    </div>
+                  )}
+                </div>
 
                 {/* Caption & Date */}
                 <div className="p-4 flex-1 flex flex-col justify-between gap-3">
@@ -755,39 +947,6 @@ export default function AdminGalleryPage() {
                     </button>
 
                     <div className="flex items-center gap-0.5">
-                      {!item.fromDriveOnly && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleMove(idx, "up")}
-                            disabled={
-                              idx === 0 ||
-                              unsavedDriveItems.length > 0 ||
-                              autoSavingDrive
-                            }
-                            className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-30 transition-colors cursor-pointer"
-                            title="Move earlier"
-                            aria-label="Move earlier"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleMove(idx, "down")}
-                            disabled={
-                              idx === allGalleryItems.length - 1 ||
-                              unsavedDriveItems.length > 0 ||
-                              autoSavingDrive
-                            }
-                            className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-30 transition-colors cursor-pointer"
-                            title="Move later"
-                            aria-label="Move later"
-                          >
-                            <ArrowDown className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      )}
-
                       <button
                         type="button"
                         onClick={() => handleEdit(item)}

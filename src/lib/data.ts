@@ -272,6 +272,27 @@ export async function swapCollectionOrder<T extends { id: string; order: number 
   return true;
 }
 
+export async function reorderCollectionItems<
+  T extends { id: string; order: number },
+>(collectionName: string, reorderedItems: T[]): Promise<void> {
+  const changed = reorderedItems
+    .map((item, idx) => ({ id: item.id, newOrder: idx, oldOrder: item.order }))
+    .filter((entry) => entry.oldOrder !== entry.newOrder);
+
+  if (changed.length === 0) return;
+
+  const BATCH_SIZE = 450;
+  for (let i = 0; i < changed.length; i += BATCH_SIZE) {
+    const batch = writeBatch(db);
+    for (const entry of changed.slice(i, i + BATCH_SIZE)) {
+      batch.update(doc(db, collectionName, entry.id), {
+        order: entry.newOrder,
+      });
+    }
+    await batch.commit();
+  }
+}
+
 // ─── Types ────────────────────────────────────────────────────────────
 
 export interface Profile {
