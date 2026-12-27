@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useEffect, useCallback } from "react";
+import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { useFirestoreCollection } from "@/hooks/useFirestoreCollection";
@@ -121,6 +121,8 @@ export default function GalleryPage() {
   const [driveLoading, setDriveLoading] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [lightboxImageLoading, setLightboxImageLoading] = useState(true);
+  const [activeCardId, setActiveCardId] = useState<string | null>(null);
+  const lastPointerTypeRef = useRef<string>("mouse");
 
   const activeBridgeUrl = useMemo(() => {
     return (
@@ -176,9 +178,40 @@ export default function GalleryPage() {
       : null;
 
   const handleOpenLightbox = (index: number) => {
+    setActiveCardId(null);
     setLightboxImageLoading(true);
     setSelectedIndex(index);
   };
+
+  const handleCardClick = (
+    itemId: string,
+    index: number,
+    hasTextMetadata: boolean
+  ) => {
+    const isTouch = lastPointerTypeRef.current === "touch";
+    if (isTouch && hasTextMetadata && activeCardId !== itemId) {
+      setActiveCardId(itemId);
+      return;
+    }
+    handleOpenLightbox(index);
+  };
+
+  // Dismiss touch-revealed overlay when tapping outside gallery cards
+  useEffect(() => {
+    if (!activeCardId) return;
+
+    const handleOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("[data-gallery-card]")) {
+        setActiveCardId(null);
+      }
+    };
+
+    document.addEventListener("pointerdown", handleOutsidePointerDown);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown);
+    };
+  }, [activeCardId]);
 
   const handlePrev = useCallback(() => {
     setSelectedIndex((prev) => {
@@ -282,48 +315,65 @@ export default function GalleryPage() {
         <div className="columns-1 sm:columns-2 lg:columns-3 gap-6 sm:gap-8 space-y-6 sm:space-y-8">
           {allItems.map((item, index) => {
             const fileIdentifier = item.fileId || item.driveUrl;
-            const hasTextMetadata = Boolean(
-              item.description?.trim() || item.date?.trim()
-            );
+            const trimmedDescription = item.description?.trim() ?? "";
+            const trimmedDate = item.date?.trim() ?? "";
+            const hasTextMetadata = Boolean(trimmedDescription || trimmedDate);
+            const isTouchActive = activeCardId === item.id;
 
             return (
               <article
                 key={item.id}
-                onClick={() => handleOpenLightbox(index)}
+                data-gallery-card={item.id}
+                onPointerDown={(e) => {
+                  lastPointerTypeRef.current = e.pointerType;
+                }}
+                onClick={() => handleCardClick(item.id, index, hasTextMetadata)}
                 className="group break-inside-avoid relative w-full rounded-2xl overflow-hidden border border-border/60 bg-muted/30 hover:border-primary/50 transition-all duration-300 shadow-sm hover:shadow-primary/10 hover:-translate-y-1 cursor-pointer"
               >
                 {/* Natural Aspect Ratio Image with Multi-Endpoint Fallback */}
                 <GalleryCardImage
                   key={fileIdentifier}
                   fileIdentifier={fileIdentifier}
-                  alt={item.description || "Portfolio gallery image"}
+                  alt={trimmedDescription || "Portfolio gallery image"}
                 />
 
-                {/* Top-Right Floating Expand Badge on Hover */}
-                <div className="absolute top-3 right-3 z-20 opacity-0 group-hover:opacity-100 transition-opacity duration-300">
+                {/* Top-Right Floating Expand Badge on Hover / Tap */}
+                <div
+                  className={`absolute top-3 right-3 z-20 transition-opacity duration-300 ${
+                    isTouchActive
+                      ? "opacity-100"
+                      : "opacity-0 group-hover:opacity-100"
+                  }`}
+                >
                   <span className="px-3 py-1.5 rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-lg">
                     <Maximize2 className="w-3.5 h-3.5" />
                     View
                   </span>
                 </div>
 
-                {/* Transparent Blur Metadata Overlay on the Image */}
+                {/* Transparent Blur Metadata Overlay (Dynamic Height, Bottom-Up on Hover / Tap) */}
                 {hasTextMetadata && (
-                  <div className="absolute inset-x-0 bottom-0 z-10 p-4 sm:p-5 bg-black/45 backdrop-blur-md border-t border-white/15 text-white transition-all duration-300 space-y-1.5">
-                    {item.date && (
-                      <div className="flex items-center justify-end">
-                        <span className="text-[11px] font-mono text-white/85 flex items-center gap-1">
-                          <Calendar className="w-3 h-3" />
-                          {item.date}
-                        </span>
-                      </div>
-                    )}
+                  <div
+                    className={`absolute inset-x-0 bottom-0 z-10 px-3.5 py-2.5 bg-black/45 backdrop-blur-md border-t border-white/15 text-white max-h-[75%] overflow-y-auto transform-gpu transition-all duration-300 ease-out ${
+                      isTouchActive
+                        ? "translate-y-0 opacity-100 pointer-events-auto"
+                        : "translate-y-full opacity-0 pointer-events-none group-hover:translate-y-0 group-hover:opacity-100 group-hover:pointer-events-auto"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      {trimmedDescription && (
+                        <p className="text-xs sm:text-sm text-white/90 leading-snug whitespace-pre-line break-words">
+                          {trimmedDescription}
+                        </p>
+                      )}
 
-                    {item.description && (
-                      <p className="text-xs sm:text-sm text-white/90 leading-relaxed whitespace-pre-line line-clamp-2">
-                        {item.description}
-                      </p>
-                    )}
+                      {trimmedDate && (
+                        <span className="ml-auto shrink-0 text-[11px] font-mono text-white/85 inline-flex items-center gap-1 whitespace-nowrap">
+                          <Calendar className="w-3 h-3" />
+                          {trimmedDate}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 )}
               </article>
