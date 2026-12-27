@@ -377,6 +377,7 @@ export interface GallerySettings {
 
 export interface DriveBridgeFile {
   id: string;
+  name?: string;
   description?: string;
   mimeType?: string;
   createdTime?: string;
@@ -903,8 +904,8 @@ export const GOOGLE_APPS_SCRIPT_BRIDGE_CODE = `// Hardened Google Apps Script Br
 
 // Strictly locked to this single public folder ID (never accepts folderId from request params)
 const FOLDER_ID = "${GOOGLE_DRIVE_GALLERY_FOLDER_ID}";
-const CACHE_KEY = "PORTFOLIO_GALLERY_ITEMS_V1";
-const CACHE_TTL_SECONDS = 120; // 2-minute cache to protect personal Google account quotas
+const CACHE_KEY = "PORTFOLIO_GALLERY_ITEMS_V2";
+const CACHE_TTL_SECONDS = 60; // 1-minute cache to keep uploads fresh while protecting Google account quotas
 
 function doGet() {
   try {
@@ -934,6 +935,7 @@ function doGet() {
 
         items.push({
           id: file.getId(),
+          name: file.getName() || "",
           description: file.getDescription() || "",
           mimeType: mime,
           createdTime: file.getDateCreated().toISOString()
@@ -974,6 +976,18 @@ export function isValidAppsScriptUrl(url: string | undefined | null): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Formats a raw Google Drive image filename into a clean readable caption (removes extension).
+ */
+export function cleanDriveFileName(fileName: string | undefined | null): string {
+  if (!fileName) return "";
+  return fileName
+    .replace(/\.[a-zA-Z0-9]{2,5}$/, "")
+    .replace(/_+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /**
@@ -1027,6 +1041,12 @@ export async function fetchDriveFolderImages(
 
       validated.push({
         id,
+        name:
+          typeof obj.name === "string"
+            ? obj.name.trim().slice(0, 300)
+            : typeof obj.title === "string"
+              ? obj.title.trim().slice(0, 300)
+              : "",
         description:
           typeof obj.description === "string"
             ? obj.description.trim().slice(0, 1000)
@@ -1065,6 +1085,13 @@ export function mergeGalleryItems(
   const merged: GalleryItem[] = [];
   const seenFileIds = new Set<string>();
 
+  const getAutoDriveCaption = (df?: DriveBridgeFile): string => {
+    if (!df) return "";
+    const fromTitle = cleanDriveFileName(df.name);
+    if (fromTitle) return fromTitle;
+    return (df.description || "").trim();
+  };
+
   // 1. Add all Firestore items first (enriching with Drive metadata if matched)
   for (const dbItem of safeDb) {
     const fid = extractDriveFileId(dbItem.fileId || dbItem.driveUrl);
@@ -1075,7 +1102,7 @@ export function mergeGalleryItems(
       id: dbItem.id,
       fileId: fid || dbItem.fileId,
       driveUrl: fid ? getDriveViewUrl(fid) : dbItem.driveUrl || "",
-      description: (dbItem.description || matchingDrive?.description || "").trim(),
+      description: (dbItem.description || getAutoDriveCaption(matchingDrive)).trim(),
       date: (dbItem.date || "").trim(),
       order: dbItem.order ?? 0,
       isHidden: Boolean(dbItem.isHidden),
@@ -1100,7 +1127,7 @@ export function mergeGalleryItems(
     merged.push({
       id: `drive_${df.id}`,
       fileId: df.id,
-      description: df.description || "",
+      description: getAutoDriveCaption(df),
       date: formattedDate || "",
       driveUrl: getDriveViewUrl(df.id),
       order: maxOrder + 1 + idx,
